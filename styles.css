@@ -1,0 +1,37 @@
+/* ウィンドウフルスクリーン有効時（html.tm-winfs-active）のプレーヤー拡大用スタイル。
+   ボタンやインジケータの見た目は content.js 側のインラインスタイルで指定する。 */
+
+html.tm-winfs-active {
+  overflow: hidden !important;
+}
+
+html.tm-winfs-active #movie_player {
+  position: fixed !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: none !important;
+  max-height: none !important;
+  z-index: 99999 !important;
+  background: #000 !important;
+}
+
+html.tm-winfs-active #movie_player .html5-video-container {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+html.tm-winfs-active #movie_player video {
+  width: 100% !important;
+  height: 100% !important;
+  left: 0 !important;
+  top: 0 !important;
+  object-fit: contain !important;
+}
+
+/* 操作バー（シークバー等）の幅もプレーヤー幅に合わせる */
+html.tm-winfs-active #movie_player .ytp-chrome-bottom {
+  width: calc(100% - 24px) !important;
+  left: 12px !important;
+}
