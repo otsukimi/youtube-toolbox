@@ -1,7 +1,7 @@
 // YouTube ツールボックス - content script
 // 統合した3機能:
 //   1) 数字キー1〜9のシーク無効化（＋動作中インジケータ）
-//   2) ウィンドウフルスクリーン（Wキー／コントロールバーのボタン）
+//   2) ウィンドウフルスクリーン（Wキー／コントロールバーのボタン。ページ移動で自動解除）
 //   3) Fキーで「ウィンドウフルスクリーン＋F11相当のブラウザフルスクリーン」連動
 //      （ブラウザ側の切り替えは background.js が chrome.windows API で行う）
 //
@@ -103,6 +103,39 @@
       comboTimer = null;
       setActive(false);
     }, COMBO_DELAY_MS);
+  }
+
+  /* ---------- ページ移動でウィンドウFS／コンボを自動解除 ---------- */
+
+  // 現在の動画ID（watchページ以外では null）
+  function currentVideoId() {
+    if (location.pathname !== '/watch') return null;
+    var m = /[?&]v=([^&]+)/.exec(location.search);
+    return m ? m[1] : null;
+  }
+
+  var lastVideoId = currentVideoId();
+
+  // 移動時は間を置かず即座に解除する（プレーヤー自体が差し替わるため、
+  // コンボ終了時の400msずらしは不要）
+  function exitAllNow() {
+    if (comboOn) {
+      clearComboTimer();
+      comboOn = false;
+      signalBackground('exit');
+    }
+    if (isActive()) setActive(false);
+  }
+
+  function onNavigateFinish() {
+    ensureAll();
+    var id = currentVideoId();
+    // 別の動画へ移った／動画ページから離れた場合だけ解除する。
+    // 同じ動画内のタイムスタンプジャンプ等では解除しない。
+    if (id !== lastVideoId && (comboOn || isActive())) {
+      exitAllNow();
+    }
+    lastVideoId = id;
   }
 
   /* ---------- キーボード（数字キー無効化＋フルスクリーン操作を1つのハンドラに統合） ---------- */
@@ -299,7 +332,7 @@
     // YouTubeはSPAでDOMが差し替わるため、監視してインジケータとボタンを維持する
     var observer = new MutationObserver(ensureAll);
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    window.addEventListener('yt-navigate-finish', ensureAll);
+    window.addEventListener('yt-navigate-finish', onNavigateFinish);
     // ボタンの取りこぼし対策の定期チェック（軽い確認のみ）
     setInterval(ensureButton, 1500);
   }
