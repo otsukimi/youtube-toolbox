@@ -1,9 +1,12 @@
 // YouTube ツールボックス - content script
 // 統合した3機能:
 //   1) 数字キー1〜9のシーク無効化（＋動作中インジケータ）
-//   2) ウィンドウフルスクリーン（Wキー／コントロールバーのボタン。ページ移動で自動解除）
+//   2) ウィンドウフルスクリーン（Wキー／コントロールバーのボタン。状態は記憶され、
+//      ページ移動・リロード・新しいタブでも維持される）
 //   3) Fキーで「ウィンドウフルスクリーン＋F11相当のブラウザフルスクリーン」連動
-//      （ブラウザ側の切り替えは background.js が chrome.windows API で行う）
+//      （ブラウザ側の切り替えは background.js が chrome.windows API で行う。
+//       コンボはページ移動で完全解除される）
+//   操作時には画面上部にポップアップ（トースト）で状態を表示する。
 //
 // 注意: YouTubeはTrusted Typesを有効化しているため、innerHTMLへの文字列代入は使わない。
 // DOMはすべて createElement / createElementNS / textContent で組み立てる。
@@ -25,6 +28,74 @@
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   }
 
+  /* ---------- ウィンドウFS状態の記憶（chrome.storage） ---------- */
+
+  var STORAGE_KEY = 'tmWinfsActive';
+
+  function saveWinfsState(on) {
+    try {
+      var obj = {};
+      obj[STORAGE_KEY] = !!on;
+      chrome.storage.local.set(obj, function () { void chrome.runtime.lastError; });
+    } catch (err) {
+      // storageが使えない環境では記憶なしで動作する
+    }
+  }
+
+  // 起動時に記憶した状態を復元し、他のタブでの変更にも追従する
+  function restoreWinfsState() {
+    try {
+      chrome.storage.local.get(STORAGE_KEY, function (res) {
+        if (res && res[STORAGE_KEY] && !comboOn) setActive(true);
+      });
+    } catch (err) {}
+    try {
+      chrome.storage.onChanged.addListener(function (changes, area) {
+        if (area !== 'local' || !changes[STORAGE_KEY] || comboOn) return;
+        var on = !!changes[STORAGE_KEY].newValue;
+        if (on !== isActive()) setActive(on);
+      });
+    } catch (err) {}
+  }
+
+  /* ---------- 操作時のポップアップ（トースト） ---------- */
+
+  var toastEl = null;
+  var toastTimer = null;
+
+  function showToast(text) {
+    if (!toastEl) {
+      toastEl = document.createElement('div');
+      toastEl.style.cssText = [
+        'position:fixed',
+        'top:18px',
+        'left:50%',
+        'transform:translateX(-50%)',
+        'z-index:100001',
+        'background:rgba(0,0,0,0.82)',
+        'color:#fff',
+        'font-size:14px',
+        'line-height:1.4',
+        'padding:8px 16px',
+        'border-radius:8px',
+        'pointer-events:none',
+        'opacity:0',
+        'transition:opacity 0.18s ease',
+        'white-space:nowrap'
+      ].join(';');
+      (document.body || document.documentElement).appendChild(toastEl);
+    }
+    toastEl.textContent = text;
+    requestAnimationFrame(function () {
+      if (toastEl) toastEl.style.opacity = '1';
+    });
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      toastTimer = null;
+      if (toastEl) toastEl.style.opacity = '0';
+    }, 1600);
+  }
+
   /* ---------- ウィンドウフルスクリーンの切り替え ---------- */
 
   function isActive() {
@@ -38,6 +109,7 @@
 
   function setActive(on) {
     document.documentElement.classList.toggle(ACTIVE_CLASS, on);
+    saveWinfsState(on);
     var btn = document.querySelector('.' + BUTTON_CLASS);
     if (btn) {
       btn.setAttribute('data-active', on ? '1' : '0');
@@ -54,9 +126,12 @@
   function toggle() {
     if (comboOn) {
       exitCombo();
+      showToast('フルスクリーンを終了しました');
       return;
     }
-    setActive(!isActive());
+    var on = !isActive();
+    setActive(on);
+    showToast(on ? 'ウィンドウフルスクリーン ON' : 'ウィンドウフルスクリーン OFF');
   }
 
   /* ---------- Fキー用：ウィンドウFS＋ブラウザFS（F11相当）の同時切り替え ---------- */
@@ -105,7 +180,7 @@
     }, COMBO_DELAY_MS);
   }
 
-  /* ---------- ページ移動でウィンドウFS／コンボを自動解除 ---------- */
+  /* ---------- ページ移動時の扱い（コンボは完全解除、ウィンドウFSは維持） ---------- */
 
   // 現在の動画ID（watchページ以外では null）
   function currentVideoId() {
@@ -130,9 +205,10 @@
   function onNavigateFinish() {
     ensureAll();
     var id = currentVideoId();
-    // 別の動画へ移った／動画ページから離れた場合だけ解除する。
-    // 同じ動画内のタイムスタンプジャンプ等では解除しない。
-    if (id !== lastVideoId && (comboOn || isActive())) {
+    // コンボ（ウィンドウFS＋ブラウザFS）は、別の動画へ移った／動画ページを
+    // 離れたら完全解除する。単なるウィンドウFSは解除せず、記憶した状態を維持する。
+    // 同じ動画内のタイムスタンプジャンプ等ではコンボも解除しない。
+    if (id !== lastVideoId && comboOn) {
       exitAllNow();
     }
     lastVideoId = id;
@@ -171,8 +247,10 @@
       e.stopPropagation();
       if (comboOn) {
         exitCombo();
+        showToast('フルスクリーンを終了しました');
       } else {
         enterCombo();
+        showToast('ウィンドウ＋ブラウザ フルスクリーン ON');
       }
       return;
     }
@@ -189,8 +267,10 @@
     if (e.key === 'Escape' && isActive()) {
       if (comboOn) {
         exitCombo();
+        showToast('フルスクリーンを終了しました');
       } else {
         setActive(false);
+        showToast('ウィンドウフルスクリーン OFF');
       }
     }
   }, true);
@@ -329,6 +409,7 @@
 
   function start() {
     ensureAll();
+    restoreWinfsState();
     // YouTubeはSPAでDOMが差し替わるため、監視してインジケータとボタンを維持する
     var observer = new MutationObserver(ensureAll);
     observer.observe(document.documentElement, { childList: true, subtree: true });
