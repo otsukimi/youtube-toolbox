@@ -217,6 +217,9 @@
   /* ---------- キーボード（数字キー無効化＋フルスクリーン操作を1つのハンドラに統合） ---------- */
 
   window.addEventListener('keydown', function (e) {
+    // 動画ページ（/watch）以外ではキー操作を一切しない
+    if (location.pathname !== '/watch') return;
+
     // Ctrl/Alt/Meta 付きはブラウザや拡張機能のショートカットの可能性があるので触らない
     if (e.ctrlKey || e.altKey || e.metaKey) return;
 
