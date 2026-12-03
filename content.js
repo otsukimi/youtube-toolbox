@@ -12,6 +12,8 @@
 //   5) コメント欄の投稿者名を、ハンドル（@...）からチャンネル名（ユーザー名）に戻す
 //   6) ライブ時計：プレイヤーの時間表示の隣に、再生位置に対応する実時刻
 //      （配信開始時刻＋再生位置）を表示する（ライブ／プレミア公開のみ）
+//   各機能はツールバーのアイコンをクリックすると出るポップアップから
+//   個別にオン／オフできる（設定は chrome.storage.local の tmSettings）。
 //
 // 注意: YouTubeはTrusted Typesを有効化しているため、innerHTMLへの文字列代入は使わない。
 // DOMはすべて createElement / createElementNS / textContent で組み立てる。
@@ -235,7 +237,7 @@
     var editable = isEditable(e.target) || isEditable(document.activeElement);
 
     // 数字キー1〜9のシーク無効化（0は対象外。テンキーも e.key が '1'〜'9' になる）
-    if (/^[1-9]$/.test(e.key)) {
+    if (settings.numkey && /^[1-9]$/.test(e.key)) {
       // テキスト入力状態では通常通り入力できるようにする
       if (editable) return;
       // YouTube側のキーハンドラに届く前に止める（captureフェーズで先回り）
@@ -251,7 +253,7 @@
     var hasPlayer = !!document.querySelector('#movie_player');
 
     // Fキーで「ウィンドウFS＋ブラウザFS」を同時切り替え（YouTube標準のFキーを上書き）
-    if ((e.key === 'f' || e.key === 'F') && hasPlayer) {
+    if ((e.key === 'f' || e.key === 'F') && hasPlayer && settings.winfs && settings.combo) {
       e.preventDefault();
       e.stopPropagation();
       if (comboOn) {
@@ -265,7 +267,7 @@
     }
 
     // WキーでウィンドウFSを切り替え（動画ページのみ）
-    if ((e.key === 'w' || e.key === 'W') && hasPlayer) {
+    if ((e.key === 'w' || e.key === 'W') && hasPlayer && settings.winfs) {
       e.preventDefault();
       e.stopPropagation();
       toggle();
@@ -283,6 +285,56 @@
       }
     }
   }, true);
+
+  /* ---------- 機能のオン／オフ設定 ---------- */
+  // ツールバーのアイコンをクリックすると出るポップアップ（popup.html）から変更する。
+  // chrome.storage.local の tmSettings に保存され、開いているタブにも即時反映される。
+
+  var DEFAULT_SETTINGS = {
+    numkey: true,     // 数字キー1〜9のシーク無効化
+    winfs: true,      // ウィンドウフルスクリーン（Wキー／ボタン）
+    combo: true,      // FキーでF11連動フルスクリーン
+    timestamp: true,  // タイムスタンプのスクロール防止
+    names: true,      // コメント欄の名前をユーザー名に戻す
+    clock: true       // ライブ時計
+  };
+  var settings = {};
+  for (var sk in DEFAULT_SETTINGS) settings[sk] = DEFAULT_SETTINGS[sk];
+
+  function applySettings(saved) {
+    if (saved) {
+      for (var k in DEFAULT_SETTINGS) {
+        if (typeof saved[k] === 'boolean') settings[k] = saved[k];
+      }
+    }
+    onSettingsChanged();
+  }
+
+  function loadSettings() {
+    try {
+      chrome.storage.local.get({ tmSettings: null }, function (items) {
+        applySettings(items && items.tmSettings);
+      });
+    } catch (e) { /* 読み込みに失敗しても初期値（全てオン）で動作する */ }
+  }
+
+  // 設定変更時の後片付け（オフにした機能の表示物を消す／入りっぱなしを解除する）
+  function onSettingsChanged() {
+    if (!settings.numkey) {
+      var badge = document.getElementById(BADGE_ID);
+      if (badge) badge.remove();
+    }
+    if (!settings.winfs) {
+      var btn = document.querySelector('.' + BUTTON_CLASS);
+      if (btn) btn.remove();
+      if (comboOn) exitCombo();
+      else if (winfsActive) setActive(false, true);
+    } else if (!settings.combo && comboOn) {
+      exitCombo();
+    }
+    if (!settings.clock) removeClock();
+    ensureAll();
+  }
 
   /* ---------- 数字キー無効化の動作中インジケータ ---------- */
 
@@ -310,6 +362,11 @@
   }
 
   function ensureBadge() {
+    if (!settings.numkey) {
+      var offBadge = document.getElementById(BADGE_ID);
+      if (offBadge) offBadge.remove();
+      return;
+    }
     if (document.getElementById(BADGE_ID)) return;
     // 指定の場所：動画ページのメニュー（ytd-watch-metadata内）
     var target = document.querySelector('#menu > .ytd-watch-metadata.style-scope')
@@ -384,6 +441,7 @@
   }
 
   function ensureButton() {
+    if (!settings.winfs) return;
     var controls = findRightControls();
     var existing = document.querySelector('.' + BUTTON_CLASS);
     if (existing) {
@@ -500,6 +558,7 @@
   }
 
   document.addEventListener('click', function (event) {
+    if (!settings.timestamp) return;
     if (!(location.pathname === '/watch' || location.pathname.indexOf('/live/') === 0)) return;
     var videoId = tsVideoIdFromUrl(location.href);
     if (!videoId) return;
@@ -611,6 +670,7 @@
   }
 
   function processCommentNames() {
+    if (!settings.names) return;
     if (location.pathname !== '/watch') return;
     var links = document.querySelectorAll(
       'ytd-comment-thread-renderer #author-text, ytd-comment-view-model #author-text, ytd-comment-renderer #author-text'
@@ -788,6 +848,10 @@
   }
 
   function ensureClock() {
+    if (!settings.clock) {
+      removeClock();
+      return;
+    }
     if (!(location.pathname === '/watch' || location.pathname.indexOf('/live/') === 0)) {
       removeClock();
       return;
@@ -814,6 +878,7 @@
   }
 
   function start() {
+    loadSettings();
     ensureAll();
     restoreWinfsState();
     processCommentNames();
