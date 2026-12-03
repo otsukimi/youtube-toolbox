@@ -7,6 +7,9 @@
 //      （ブラウザ側の切り替えは background.js が chrome.windows API で行う。
 //       コンボはページ移動で完全解除される）
 //   操作時には画面上部にポップアップ（トースト）で状態を表示する。
+//   4) タイムスタンプクリック時のスクロール防止（コメント・概要欄の時刻リンクと
+//      チャプターを、ページ遷移やスクロールなしに直接シークする）
+//   5) コメント欄の投稿者名を、ハンドル（@...）からチャンネル名（ユーザー名）に戻す
 //
 // 注意: YouTubeはTrusted Typesを有効化しているため、innerHTMLへの文字列代入は使わない。
 // DOMはすべて createElement / createElementNS / textContent で組み立てる。
@@ -204,6 +207,7 @@
 
   function onNavigateFinish() {
     ensureAll();
+    processCommentNames();
     var id = currentVideoId();
     // コンボ（ウィンドウFS＋ブラウザFS）は、別の動画へ移った／動画ページを
     // 離れたら完全解除する。単なるウィンドウFSは解除せず、記憶した状態を維持する。
@@ -403,6 +407,215 @@
     }
   }
 
+  /* ---------- タイムスタンプクリック時のスクロール防止 ---------- */
+  // 拡張機能「prevent timestamp scrolling for YouTube」(Copyright (c) 2023 Akisato Li,
+  // MIT License) のコードを基に組み込んだもの。コメント欄や概要欄のタイムスタンプ／
+  // チャプターをクリックしたとき、ページ遷移やスクロールをせずにその時刻へシークする。
+
+  function tsVideoIdFromUrl(url) {
+    try {
+      var u = new URL(url, 'https://www.youtube.com/watch');
+      if (u.pathname === '/watch') return u.searchParams.get('v');
+      if (u.pathname.indexOf('/live/') === 0) return u.pathname.split('/')[2] || null;
+      return null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function tsParam(url, key) {
+    try {
+      return new URL(url, 'https://www.youtube.com/watch').searchParams.get(key);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // "90" / "90s" / "1m30s" / "1h2m3s" を秒に変換する
+  function tsParseTime(t) {
+    if (t === null || t === undefined) return 0;
+    if (/^\d+$/.test(t)) return parseInt(t, 10);
+    var m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(t);
+    if (!m) return parseInt(t, 10) || 0;
+    return (parseInt(m[1] || '0', 10) * 3600)
+      + (parseInt(m[2] || '0', 10) * 60)
+      + parseInt(m[3] || '0', 10);
+  }
+
+  // 要素のテキストがタイムスタンプ形式（例: 12:34 / 1:02:03）かどうか
+  function tsIsTimestampText(ele) {
+    var str = ele.textContent || '';
+    var ctColon = 0;
+    var ctNum = 0;
+    for (var i = 0; i < str.length; i++) {
+      var c = str[i];
+      if (c === ':') {
+        if (ctNum === 1 || ctNum === 2) { ctNum = 0; ctColon++; }
+        else return false;
+      } else if (c >= '0' && c <= '9') {
+        ctNum++;
+      } else {
+        return false;
+      }
+    }
+    return ctNum === 2 && (ctColon === 1 || ctColon === 2);
+  }
+
+  // ページ翻訳で <font> が挟まる場合の調整（元コードの挙動に合わせる）
+  function tsToOriginal(ele) {
+    if (ele.tagName === 'FONT' && ele.parentElement && ele.parentElement.parentElement) {
+      return ele.parentElement.parentElement;
+    }
+    return ele;
+  }
+
+  function tsIsEndpoint(videoId, ele) {
+    return !!ele &&
+      ele.tagName === 'A' &&
+      ele.getAttribute('id') === 'endpoint' &&
+      tsVideoIdFromUrl(ele.getAttribute('href')) === videoId &&
+      tsParam(ele.getAttribute('href'), 't') !== null;
+  }
+
+  // チャプターのendpointはクリック対象の子要素になっていることがあるため、
+  // 最大3回まで親要素をたどって探す
+  function tsGetEndpoint(videoId, ele) {
+    for (var i = 0; i < 4; i++) {
+      if (!ele) break;
+      if (tsIsEndpoint(videoId, ele)) return ele;
+      ele = ele.parentElement;
+    }
+    return null;
+  }
+
+  function tsSeek(linkEle, event) {
+    var video = document.querySelector('video');
+    if (!video) return;
+    video.currentTime = tsParseTime(tsParam(linkEle.getAttribute('href'), 't'));
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+  }
+
+  document.addEventListener('click', function (event) {
+    if (!(location.pathname === '/watch' || location.pathname.indexOf('/live/') === 0)) return;
+    var videoId = tsVideoIdFromUrl(location.href);
+    if (!videoId) return;
+    var target = event.target;
+    if (!target || target.nodeType !== 1) return;
+
+    // タイムスタンプ（この動画への時刻リンク）
+    if (tsIsTimestampText(target)) {
+      var link = tsToOriginal(target);
+      if (link && link.getAttribute && tsVideoIdFromUrl(link.getAttribute('href')) === videoId) {
+        tsSeek(link, event);
+        return;
+      }
+    }
+
+    // チャプター
+    var endpoint = tsGetEndpoint(videoId, tsToOriginal(target));
+    if (endpoint) tsSeek(endpoint, event);
+  }, true);
+
+  /* ---------- コメント欄の名前をハンドルからユーザー名に戻す ---------- */
+  // 拡張機能「YouTubeコメント欄の名前を元に戻す」と同等の中心機能を自前実装したもの
+  // （元のコードは組み込まず、仕組みのみ参考にした）。
+  // 投稿者のチャンネルIDからRSSフィードのタイトル（＝チャンネル名）を取得して
+  // 置き換える。ハンドル形式のリンクはチャンネルページの og:title から解決する。
+  // 対象は動画ページのコメント投稿者名のみ（ライブチャット・Studioは対象外）。
+
+  var channelNameCache = {};  // key -> チャンネル名（'' は取得失敗）
+  var nameWaiters = {};       // key -> [適用関数]
+
+  function decodeEntities(s) {
+    return s.replace(/&amp;/g, '&').replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+  }
+
+  function fetchNameByChannelId(channelId, done) {
+    fetch('https://www.youtube.com/feeds/videos.xml?channel_id=' + encodeURIComponent(channelId))
+      .then(function (res) { return res.ok ? res.text() : ''; })
+      .then(function (xml) {
+        var name = '';
+        if (xml) {
+          var doc = new DOMParser().parseFromString(xml, 'text/xml');
+          var title = doc.querySelector('title');
+          if (title) name = (title.textContent || '').trim();
+        }
+        done(name);
+      })
+      .catch(function () { done(''); });
+  }
+
+  function fetchNameByHandle(handle, done) {
+    fetch('https://www.youtube.com/' + handle)
+      .then(function (res) { return res.ok ? res.text() : ''; })
+      .then(function (html) {
+        var name = '';
+        var m = /<meta property="og:title" content="([^"]*)"/.exec(html || '');
+        if (m) name = decodeEntities(m[1]).trim();
+        done(name);
+      })
+      .catch(function () { done(''); });
+  }
+
+  function resolveChannelName(key, fetcher, apply) {
+    if (channelNameCache[key] !== undefined) {
+      if (channelNameCache[key]) apply(channelNameCache[key]);
+      return;
+    }
+    if (nameWaiters[key]) {
+      nameWaiters[key].push(apply);
+      return;
+    }
+    nameWaiters[key] = [apply];
+    fetcher(function (name) {
+      channelNameCache[key] = name;
+      var ws = nameWaiters[key] || [];
+      delete nameWaiters[key];
+      if (name) {
+        for (var i = 0; i < ws.length; i++) ws[i](name);
+      }
+    });
+  }
+
+  function processAuthorLink(link) {
+    var href = link.getAttribute('href') || '';
+    if (!href) return;
+    // YouTubeはDOM要素を使い回すため、処理済み判定はhrefとセットで持つ
+    if (link.getAttribute('data-tm-name-for') === href) return;
+    link.setAttribute('data-tm-name-for', href);
+
+    var apply = function (name) {
+      if (link.getAttribute('href') !== href) return; // 別の投稿者に使い回されていたら何もしない
+      if (!link.title) link.title = (link.textContent || '').trim();
+      link.textContent = name;
+    };
+
+    var idMatch = /\/channel\/(UC[\w-]+)/.exec(href);
+    if (idMatch) {
+      (function (id) {
+        resolveChannelName('id:' + id, function (done) { fetchNameByChannelId(id, done); }, apply);
+      })(idMatch[1]);
+      return;
+    }
+    var handleMatch = /\/(@[^\/?#]+)/.exec(href);
+    if (handleMatch) {
+      (function (h) {
+        resolveChannelName('h:' + h, function (done) { fetchNameByHandle(h, done); }, apply);
+      })(handleMatch[1]);
+    }
+  }
+
+  function processCommentNames() {
+    if (location.pathname !== '/watch') return;
+    var links = document.querySelectorAll(
+      'ytd-comment-thread-renderer #author-text, ytd-comment-view-model #author-text, ytd-comment-renderer #author-text'
+    );
+    for (var i = 0; i < links.length; i++) processAuthorLink(links[i]);
+  }
+
   /* ---------- 起動 ---------- */
 
   function ensureAll() {
@@ -413,6 +626,9 @@
   function start() {
     ensureAll();
     restoreWinfsState();
+    processCommentNames();
+    // コメントはスクロールで随時読み込まれるため、定期的に未処理分を拾う
+    setInterval(processCommentNames, 2000);
     // YouTubeはSPAでDOMが差し替わるため、監視してインジケータとボタンを維持する
     var observer = new MutationObserver(ensureAll);
     observer.observe(document.documentElement, { childList: true, subtree: true });
