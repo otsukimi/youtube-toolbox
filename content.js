@@ -12,8 +12,12 @@
 //   5) コメント欄の投稿者名を、ハンドル（@...）からチャンネル名（ユーザー名）に戻す
 //   6) ライブ時計：プレイヤーの時間表示の隣に、再生位置に対応する実時刻
 //      （配信開始時刻＋再生位置）を表示する（ライブ／プレミア公開のみ）
+//   7) コントロールバーのピクチャーインピクチャー（PiP）ボタン
+//      （ウィンドウFSボタンの左隣。クリックでPiPの開始／終了）
 //   各機能はツールバーのアイコンをクリックすると出るポップアップから
 //   個別にオン／オフできる（設定は chrome.storage.local の tmSettings）。
+//   ウィンドウFSの追加設定として「ウィンドウを動画サイズに合わせる」もある
+//   （ウィンドウ自体の拡縮は background.js が chrome.windows で行う）。
 //
 // 注意: YouTubeはTrusted Typesを有効化しているため、innerHTMLへの文字列代入は使わない。
 // DOMはすべて createElement / createElementNS / textContent で組み立てる。
@@ -103,6 +107,43 @@
     }, 1600);
   }
 
+  /* ---------- ウィンドウを動画サイズに合わせる ---------- */
+  // ウィンドウFSの間だけ、ブラウザウィンドウ自体を動画の解像度に合わせて拡縮する
+  // （background.js が chrome.windows で実行し、終了時は元の大きさ・位置に戻す）。
+
+  function requestFit() {
+    var video = document.querySelector('video');
+    if (!video) return;
+    if (!video.videoWidth || !video.videoHeight) {
+      // 動画のメタデータがまだなら、読み込まれたタイミングで一度だけ再試行する
+      video.addEventListener('loadedmetadata', function h() {
+        video.removeEventListener('loadedmetadata', h);
+        if (isActive() && settings.fit && !comboOn) requestFit();
+      });
+      return;
+    }
+    try {
+      var p = chrome.runtime.sendMessage({
+        type: 'winfs-fit',
+        action: 'enter',
+        videoWidth: video.videoWidth,
+        videoHeight: video.videoHeight,
+        chromeWidth: window.outerWidth - window.innerWidth,
+        chromeHeight: window.outerHeight - window.innerHeight,
+        availWidth: screen.availWidth,
+        availHeight: screen.availHeight
+      });
+      if (p && p.catch) p.catch(function () {});
+    } catch (err) {}
+  }
+
+  function requestUnfit() {
+    try {
+      var p = chrome.runtime.sendMessage({ type: 'winfs-fit', action: 'exit' });
+      if (p && p.catch) p.catch(function () {});
+    } catch (err) {}
+  }
+
   /* ---------- ウィンドウフルスクリーンの切り替え ---------- */
 
   function isActive() {
@@ -117,6 +158,11 @@
   function setActive(on) {
     document.documentElement.classList.toggle(ACTIVE_CLASS, on);
     saveWinfsState(on);
+    if (settings.fit) {
+      // コンボ（F11連動）の入り口ではサイズ合わせをしない（直後に全画面化されるため）
+      if (on && !comboOn) requestFit();
+      if (!on) requestUnfit();
+    }
     var btn = document.querySelector('.' + BUTTON_CLASS);
     if (btn) {
       btn.setAttribute('data-active', on ? '1' : '0');
@@ -219,6 +265,8 @@
     if (id !== lastVideoId && comboOn) {
       exitAllNow();
     }
+    // ウィンドウFSを維持したまま別の動画へ移ったら、新しい動画のサイズに合わせ直す
+    if (id !== lastVideoId && isActive() && settings.fit && !comboOn) requestFit();
     lastVideoId = id;
   }
 
@@ -294,6 +342,8 @@
     numkey: true,     // 数字キー1〜9のシーク無効化
     winfs: true,      // ウィンドウフルスクリーン（Wキー／ボタン）
     combo: true,      // FキーでF11連動フルスクリーン
+    fit: false,       // ウィンドウFS時にウィンドウを動画サイズに合わせる
+    pip: true,        // コントロールバーのPiPボタン
     timestamp: true,  // タイムスタンプのスクロール防止
     names: true,      // コメント欄の名前をユーザー名に戻す
     clock: true       // ライブ時計
@@ -333,6 +383,9 @@
       exitCombo();
     }
     if (!settings.clock) removeClock();
+    if (!settings.pip) removePipButton();
+    if (!settings.fit) requestUnfit();
+    else if (isActive() && !comboOn) requestFit();
     ensureAll();
   }
 
@@ -466,6 +519,123 @@
       controls.appendChild(btn);
     }
   }
+
+  /* ---------- コントロールバーのPiPボタン（ウィンドウFSボタンの左隣） ---------- */
+
+  var PIP_BUTTON_CLASS = 'tm-pip-button';
+
+  function createPipIcon() {
+    var svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '24');
+    svg.setAttribute('height', '24');
+    svg.setAttribute('fill', 'currentColor');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.style.pointerEvents = 'none';
+    var path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', 'M19 7h-8v6h8V7zm2-4H3a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 16H3V5h18v14z');
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function isPipActive() {
+    return !!document.pictureInPictureElement;
+  }
+
+  function updatePipButton() {
+    var btn = document.querySelector('.' + PIP_BUTTON_CLASS);
+    if (!btn) return;
+    var on = isPipActive();
+    btn.setAttribute('data-active', on ? '1' : '0');
+    btn.style.color = on ? '#3ea6ff' : '#fff';
+  }
+
+  function togglePip() {
+    try {
+      if (isPipActive()) {
+        document.exitPictureInPicture().catch(function () {});
+        return;
+      }
+      var video = document.querySelector('#movie_player video') || document.querySelector('video');
+      if (!video || video.disablePictureInPicture) return;
+      var p = video.requestPictureInPicture();
+      if (p && p.catch) p.catch(function () {});
+    } catch (err) {}
+  }
+
+  function createPipButton() {
+    var btn = document.createElement('button');
+    btn.className = 'ytp-button ' + PIP_BUTTON_CLASS;
+    btn.type = 'button';
+    btn.title = 'ピクチャーインピクチャー';
+    btn.setAttribute('aria-label', btn.title);
+    btn.setAttribute('data-active', isPipActive() ? '1' : '0');
+    btn.style.cssText = [
+      'background:none',
+      'border:none',
+      'cursor:pointer',
+      'width:48px',
+      'height:100%',
+      'min-height:36px',
+      'padding:0',
+      'position:relative',
+      'overflow:visible',
+      'outline:none',
+      'display:inline-flex',
+      'align-items:center',
+      'justify-content:center',
+      'flex:none',
+      'vertical-align:top',
+      'color:' + (isPipActive() ? '#3ea6ff' : '#fff')
+    ].join(';');
+    btn.appendChild(createPipIcon());
+    btn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      togglePip();
+    });
+    return btn;
+  }
+
+  function ensurePipButton() {
+    if (!settings.pip) return;
+    var controls = findRightControls();
+    var existing = document.querySelector('.' + PIP_BUTTON_CLASS);
+    if (existing) {
+      if (controls && controls.contains(existing)) {
+        updatePipButton();
+        return;
+      }
+      existing.remove();
+    }
+    if (!controls) return;
+
+    var btn = createPipButton();
+    // ウィンドウFSボタンがあればその左隣、なければ全画面ボタンの左隣に入れる
+    var scope = controls.closest('.ytp-chrome-controls') || controls;
+    var winfsBtn = scope.querySelector('.' + BUTTON_CLASS);
+    var fsBtn = scope.querySelector('.ytp-fullscreen-button');
+    try {
+      if (winfsBtn && winfsBtn.parentNode) {
+        winfsBtn.parentNode.insertBefore(btn, winfsBtn);
+      } else if (fsBtn && fsBtn.parentNode) {
+        fsBtn.parentNode.insertBefore(btn, fsBtn);
+      } else {
+        controls.appendChild(btn);
+      }
+    } catch (err) {
+      controls.appendChild(btn);
+    }
+  }
+
+  function removePipButton() {
+    var btn = document.querySelector('.' + PIP_BUTTON_CLASS);
+    if (btn) btn.remove();
+  }
+
+  // PiPの開始／終了に合わせてボタンの色を切り替える
+  document.addEventListener('enterpictureinpicture', updatePipButton);
+  document.addEventListener('leavepictureinpicture', updatePipButton);
 
   /* ---------- タイムスタンプクリック時のスクロール防止 ---------- */
   // 拡張機能「prevent timestamp scrolling for YouTube」(Copyright (c) 2023 Akisato Li,
@@ -874,6 +1044,7 @@
   function ensureAll() {
     ensureBadge();
     ensureButton();
+    ensurePipButton();
     ensureClock();
   }
 

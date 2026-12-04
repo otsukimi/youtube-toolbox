@@ -8,6 +8,8 @@ var DEFAULT_SETTINGS = {
   numkey: true,
   winfs: true,
   combo: true,
+  fit: false,
+  pip: true,
   timestamp: true,
   names: true,
   clock: true
