@@ -31,6 +31,10 @@
 //   もう1つの追加設定「動画の終了時にフルスクリーンを解除する」（初期値オフ）:
 //   動画が最後まで再生されたら（ライブ配信・プレミア公開の終了時を含む）、
 //   ウィンドウFS／F11連動コンボを自動で終了する。
+//   ウィンドウFS中は、通常の全画面の呼び出し（動画のダブルクリック／
+//   プレイヤーの全画面ボタン）をブロックする（Fキーは 3) で上書き済み）。
+//   イベントの先回りに加え、全画面APIの呼び出し自体も fsblock.js
+//   （MAIN world）がウィンドウFS中だけ無効化する。
 //
 // 注意: YouTubeはTrusted Typesを有効化しているため、innerHTMLへの文字列代入は使わない。
 // DOMはすべて createElement / createElementNS / textContent で組み立てる。
@@ -362,6 +366,43 @@
     var video = document.querySelector('#movie_player video') || document.querySelector('video');
     if (video && video.ended) exitFullscreenOnEnd();
   }
+
+  /* ---------- WinFS中の通常フルスクリーン呼び出しブロック ---------- */
+  // ウィンドウFS中（F11連動コンボ中を含む）に、動画のダブルクリックや
+  // プレイヤーの全画面ボタンから YouTube 本来の全画面が呼ばれると、
+  // ウィンドウFSと二重の全画面状態になってしまう。そのため capture
+  // フェーズで先回りしてイベントを止める。受ける場所は document では
+  // なく window（数字キー無効化と同じ）：document で受けると YouTube 側の
+  // ハンドラが先に動いてしまう場合があった（v1.13.0 の実機報告）。
+  // Fキーはキーハンドラ側で上書き済み。
+  // さらに本命の対策として、fsblock.js（MAIN world）が全画面API
+  // （requestFullscreen）の呼び出し自体をウィンドウFS中だけ無効化する。
+  // イベントをどう経由しても、APIが動かなければ全画面にはならない。
+  // v1.13.0 にあった fullscreenchange での即時解除は、コンボへの干渉の
+  // 可能性を排除するため廃止した（API無効化で代替できる）。
+
+  function blockNativeFullscreen(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    showToast('ウィンドウフルスクリーン中は通常の全画面は使えません');
+  }
+
+  // 動画（プレイヤー全体）のダブルクリックによる全画面化を止める
+  window.addEventListener('dblclick', function (e) {
+    if (!settings.winfs || !isActive()) return;
+    var player = document.querySelector('#movie_player');
+    if (player && e.target && player.contains(e.target)) blockNativeFullscreen(e);
+  }, true);
+
+  // プレイヤーの全画面ボタンのクリックを止める
+  window.addEventListener('click', function (e) {
+    if (!settings.winfs || !isActive()) return;
+    var t = e.target;
+    if (!t || t.nodeType !== 1) return;
+    var btn = t.closest ? t.closest('.ytp-fullscreen-button') : null;
+    if (btn) blockNativeFullscreen(e);
+  }, true);
 
   /* ---------- Fキー用：ウィンドウFS＋ブラウザFS（F11相当）の同時切り替え ---------- */
 
