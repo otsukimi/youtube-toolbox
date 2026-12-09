@@ -1,5 +1,6 @@
-/* ウィンドウフルスクリーン有効時（html.tm-winfs-active）のプレーヤー拡大用スタイル。
-   ボタンやインジケータの見た目は content.js 側のインラインスタイルで指定する。 */
+/* ウィンドウフルスクリーン有効時（html.tm-winfs-active）のプレーヤー拡大用スタイルと、
+   チャンネル透かし／エンドスクリーンの非表示。
+   ボタンの見た目は content.js 側のインラインスタイルで指定する。 */
 
 html.tm-winfs-active {
   overflow: hidden !important;
@@ -34,4 +35,25 @@ html.tm-winfs-active #movie_player video {
 html.tm-winfs-active #movie_player .ytp-chrome-bottom {
   width: calc(100% - 24px) !important;
   left: 12px !important;
+}
+
+/* ウィンドウフルスクリーン中の動画タイトル表示（content.js が #movie_player 内に作る）。
+   見た目と表示／消去は content.js のインラインスタイルとタイマーが担う。 */
+html.tm-winfs-active #movie_player #tm-winfs-title {
+  z-index: 100 !important;
+}
+
+/* 本家YouTubeの全画面表示中は、動画右下のチャンネル透かし
+   （チャンネルロゴのウォーターマーク）を表示しない。
+   ウィンドウフルスクリーンはYouTube側から見ると全画面ではないため、
+   透かし自体が出てこず対象外（F11連動のブラウザ全画面も同様）。 */
+:fullscreen .ytp-watermark,
+#movie_player.ytp-fullscreen .ytp-watermark {
+  display: none !important;
+}
+
+/* 動画終了時の関連動画（エンドスクリーンのサムネイル一覧）を表示しない。
+   フルスクリーンかどうかに関わらず常に適用する。 */
+#movie_player .ytp-endscreen-content {
+  display: none !important;
 }

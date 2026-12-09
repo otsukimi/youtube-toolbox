@@ -1,23 +1,36 @@
 // YouTube ツールボックス - content script
 // 統合した3機能:
-//   1) 数字キー1〜9のシーク無効化（＋動作中インジケータ）
+//   1) 数字キー1〜9のシーク無効化
 //   2) ウィンドウフルスクリーン（Wキー／コントロールバーのボタン。状態は記憶され、
 //      ページ移動・リロード・新しいタブでも維持される）
+//      ウィンドウFS中はプレーヤーが画面全体を覆い、ページ側の動画タイトルが
+//      見えなくなるため、プレーヤー上部にタイトルを重ねて表示する
+//      （本家YouTubeの全画面タイトルと同じ挙動：開始時・マウス操作時・
+//       タイトル変化時に現れ、一時停止中も含め3秒で自動で消える）
 //   3) Fキーで「ウィンドウフルスクリーン＋F11相当のブラウザフルスクリーン」連動
 //      （ブラウザ側の切り替えは background.js が chrome.windows API で行う。
 //       コンボはページ移動で完全解除される）
 //   操作時には画面上部にポップアップ（トースト）で状態を表示する。
 //   4) タイムスタンプクリック時のスクロール防止（コメント・概要欄の時刻リンクと
 //      チャプターを、ページ遷移やスクロールなしに直接シークする）
-//   5) コメント欄の投稿者名を、ハンドル（@...）からチャンネル名（ユーザー名）に戻す
+//   5) 投稿者名を、ハンドル（@...）からチャンネル名に戻す
+//      （対象：動画ページのコメント＋ライブチャットとそのリプレイ。
+//       表示形式は設定で「チャンネル名」「チャンネル名 (@ユーザー名)」「@ユーザー名 (チャンネル名)」から選択）
 //   6) ライブ時計：プレイヤーの時間表示の隣に、再生位置に対応する実時刻
 //      （配信開始時刻＋再生位置）を表示する（ライブ／プレミア公開のみ）
 //   7) コントロールバーのピクチャーインピクチャー（PiP）ボタン
 //      （ウィンドウFSボタンの左隣。クリックでPiPの開始／終了）
+//   8) 表示の整理（styles.css で実施）：本家の全画面表示中は動画右下の
+//      チャンネル透かしを隠し（ウィンドウFSはYouTube側では全画面でない
+//      ため透かし自体が出ず対象外）、動画終了時の関連動画
+//      （エンドスクリーン）はフルスクリーンかどうかに関わらず常に隠す
 //   各機能はツールバーのアイコンをクリックすると出るポップアップから
 //   個別にオン／オフできる（設定は chrome.storage.local の tmSettings）。
 //   ウィンドウFSの追加設定として「ウィンドウを動画サイズに合わせる」もある
 //   （ウィンドウ自体の拡縮は background.js が chrome.windows で行う）。
+//   もう1つの追加設定「動画の終了時にフルスクリーンを解除する」（初期値オフ）:
+//   動画が最後まで再生されたら（ライブ配信・プレミア公開の終了時を含む）、
+//   ウィンドウFS／F11連動コンボを自動で終了する。
 //
 // 注意: YouTubeはTrusted Typesを有効化しているため、innerHTMLへの文字列代入は使わない。
 // DOMはすべて createElement / createElementNS / textContent で組み立てる。
@@ -26,7 +39,7 @@
 
   var ACTIVE_CLASS = 'tm-winfs-active';
   var BUTTON_CLASS = 'tm-winfs-button';
-  var BADGE_ID = 'tm-numseek-badge';
+  var TITLE_ID = 'tm-winfs-title';
   var SVG_NS = 'http://www.w3.org/2000/svg';
 
   /* ---------- 共通 ---------- */
@@ -52,6 +65,30 @@
       // storageが使えない環境では記憶なしで動作する
     }
   }
+
+  /* ---------- パニックボタン（設定メニューからの一括解除） ---------- */
+  // ポップアップのボタンから全タブへ送られる 'tm-winfs-panic' を受けて、
+  // このタブのウィンドウFS関連をすべて解除する：F11連動コンボ中ならコンボ
+  // ごと終了し、サイズ合わせ中ならウィンドウを元の大きさに戻し、
+  // 記憶した状態も消す（他のタブは storage の変更通知でも追従する）。
+
+  function panicExitWinfs() {
+    if (comboOn) {
+      exitCombo();
+      showToast('フルスクリーンをすべて解除しました');
+    } else if (isActive()) {
+      setActive(false);
+      showToast('ウィンドウフルスクリーンをすべて解除しました');
+    }
+    saveWinfsState(false);
+    requestUnfit();
+  }
+
+  try {
+    chrome.runtime.onMessage.addListener(function (msg) {
+      if (msg && msg.type === 'tm-winfs-panic') panicExitWinfs();
+    });
+  } catch (err) {}
 
   // 起動時に記憶した状態を復元し、他のタブでの変更にも追従する
   function restoreWinfsState() {
@@ -174,6 +211,13 @@
     notifyResize();
     setTimeout(notifyResize, 50);
     setTimeout(notifyResize, 300);
+    // タイトル表示の追従（ON時は作って見せ、OFF時は取り除く）
+    if (on) {
+      ensureWinfsTitle();
+      showWinfsTitle();
+    } else {
+      removeWinfsTitle();
+    }
   }
 
   function toggle() {
@@ -185,6 +229,138 @@
     var on = !isActive();
     setActive(on);
     showToast(on ? 'ウィンドウフルスクリーン ON' : 'ウィンドウフルスクリーン OFF');
+  }
+
+  /* ---------- ウィンドウFS時の動画タイトル表示 ---------- */
+  // ウィンドウFS中は #movie_player が画面全体を覆うため、その下にある
+  // ページ側のタイトル（ytd-watch-metadata の h1）が見えなくなる。
+  // その補完として、プレーヤーの上部にタイトルを重ねて表示する。
+  // 表示は本家YouTubeの全画面タイトルに忠実に寄せる：マウスを動かしたとき・
+  // 再生開始直後・別の動画に移ったときに現れ、一時停止中かどうかに関わらず
+  // 3秒で消える。再表示はマウス操作（移動）で行う。
+
+  var winfsTitleTimer = null;
+
+  // 現在の動画タイトルを取る。ページ側の見出しを最優先し、
+  // 取れない場合はプレーヤー内蔵のタイトル、最後に document.title を使う。
+  function getVideoTitle() {
+    var h1 = document.querySelector('ytd-watch-metadata h1 yt-formatted-string')
+      || document.querySelector('ytd-watch-metadata h1');
+    var t = h1 ? (h1.textContent || '').trim() : '';
+    if (t) return t;
+    var link = document.querySelector('#movie_player .ytp-title-link');
+    t = link ? (link.textContent || '').trim() : '';
+    if (t) return t;
+    t = (document.title || '').replace(/^\(\d+\)\s*/, '').replace(/\s*-\s*YouTube\s*$/, '').trim();
+    return t;
+  }
+
+  function createWinfsTitle() {
+    var el = document.createElement('div');
+    el.id = TITLE_ID;
+    el.style.cssText = [
+      'position:absolute',
+      'top:0',
+      'left:0',
+      'right:0',
+      'padding:20px 24px 40px',
+      'background:linear-gradient(to bottom, rgba(0,0,0,0.7), rgba(0,0,0,0))',
+      'color:#fff',
+      'font-size:22px',
+      'line-height:1.35',
+      'font-weight:500',
+      'text-shadow:0 1px 3px rgba(0,0,0,0.6)',
+      'pointer-events:none',
+      'z-index:100',
+      'opacity:0',
+      'transition:opacity 0.3s ease',
+      'overflow:hidden',
+      'display:-webkit-box',
+      '-webkit-line-clamp:2',
+      '-webkit-box-orient:vertical',
+      'word-break:break-word'
+    ].join(';');
+    return el;
+  }
+
+  function scheduleWinfsTitleHide() {
+    if (winfsTitleTimer) clearTimeout(winfsTitleTimer);
+    winfsTitleTimer = setTimeout(function () {
+      winfsTitleTimer = null;
+      // 本家と同じく、一時停止中でも容赦なく消す。再表示はマウス操作で。
+      var el = document.getElementById(TITLE_ID);
+      if (el) el.style.opacity = '0';
+    }, 3000);
+  }
+
+  function showWinfsTitle() {
+    var el = document.getElementById(TITLE_ID);
+    if (!el) return;
+    if (el.style.opacity !== '1') el.style.opacity = '1';
+    scheduleWinfsTitleHide();
+  }
+
+  function removeWinfsTitle() {
+    if (winfsTitleTimer) {
+      clearTimeout(winfsTitleTimer);
+      winfsTitleTimer = null;
+    }
+    var el = document.getElementById(TITLE_ID);
+    if (el) el.remove();
+  }
+
+  function ensureWinfsTitle() {
+    if (!isActive() || !settings.winfs || location.pathname !== '/watch') {
+      removeWinfsTitle();
+      return;
+    }
+    var player = document.querySelector('#movie_player');
+    if (!player) return;
+    var el = document.getElementById(TITLE_ID);
+    var created = false;
+    if (!el) {
+      el = createWinfsTitle();
+      created = true;
+    }
+    if (el.parentNode !== player) player.appendChild(el);
+    var title = getVideoTitle();
+    if (!title) return;
+    // 値が変わるときだけ書き換える（ライブ時計と同じく、毎回の書き換えが
+    // MutationObserver 経由で ensureAll を再入させるのを防ぐ）
+    if (el.textContent !== title) {
+      el.textContent = title;
+      el.setAttribute('title', title);
+      showWinfsTitle();
+    } else if (created) {
+      showWinfsTitle();
+    }
+  }
+
+  /* ---------- 動画の終了時にフルスクリーンを解除する ---------- */
+  // 設定 exitOnEnd がオンのとき、動画が最後まで再生されたら
+  // ウィンドウFS（F11連動コンボ中ならコンボごと）を自動で終了する。
+  // ライブ配信・プレミア公開は、配信が終わって再生が終端に達した時点で
+  // video の ended が立つため、同じ仕組みで扱える。
+  // ended イベントの取りこぼし対策として、再生中の定期チェックでも
+  // video.ended を見て同じ処理を行う（1回の終了につき1回だけ）。
+
+  var endExitHandled = false; // この「終了」に対して解除済みかどうか
+
+  function exitFullscreenOnEnd() {
+    if (!settings.exitOnEnd || !isActive() || endExitHandled) return;
+    endExitHandled = true;
+    if (comboOn) {
+      exitCombo();
+      showToast('動画が終了したため、フルスクリーンを終了しました');
+    } else {
+      setActive(false);
+      showToast('動画が終了したため、ウィンドウフルスクリーンを終了しました');
+    }
+  }
+
+  function checkVideoEnded() {
+    var video = document.querySelector('#movie_player video') || document.querySelector('video');
+    if (video && video.ended) exitFullscreenOnEnd();
   }
 
   /* ---------- Fキー用：ウィンドウFS＋ブラウザFS（F11相当）の同時切り替え ---------- */
@@ -256,6 +432,7 @@
   }
 
   function onNavigateFinish() {
+    endExitHandled = false;
     ensureAll();
     processCommentNames();
     var id = currentVideoId();
@@ -343,18 +520,25 @@
     winfs: true,      // ウィンドウフルスクリーン（Wキー／ボタン）
     combo: true,      // FキーでF11連動フルスクリーン
     fit: false,       // ウィンドウFS時にウィンドウを動画サイズに合わせる
+    exitOnEnd: false, // 動画の終了時にフルスクリーンを解除する
     pip: true,        // コントロールバーのPiPボタン
     timestamp: true,  // タイムスタンプのスクロール防止
-    names: true,      // コメント欄の名前をユーザー名に戻す
+    names: true,      // コメント・ライブチャットの名前をチャンネル名に戻す
+    nameFormat: 'name', // 名前の表示形式: 'name' | 'nameHandle' | 'handleName'
     clock: true       // ライブ時計
   };
   var settings = {};
   for (var sk in DEFAULT_SETTINGS) settings[sk] = DEFAULT_SETTINGS[sk];
 
+  var NAME_FORMATS = ['name', 'nameHandle', 'handleName'];
+
   function applySettings(saved) {
     if (saved) {
       for (var k in DEFAULT_SETTINGS) {
         if (typeof saved[k] === 'boolean') settings[k] = saved[k];
+      }
+      if (typeof saved.nameFormat === 'string' && NAME_FORMATS.indexOf(saved.nameFormat) !== -1) {
+        settings.nameFormat = saved.nameFormat;
       }
     }
     onSettingsChanged();
@@ -370,15 +554,11 @@
 
   // 設定変更時の後片付け（オフにした機能の表示物を消す／入りっぱなしを解除する）
   function onSettingsChanged() {
-    if (!settings.numkey) {
-      var badge = document.getElementById(BADGE_ID);
-      if (badge) badge.remove();
-    }
     if (!settings.winfs) {
       var btn = document.querySelector('.' + BUTTON_CLASS);
       if (btn) btn.remove();
       if (comboOn) exitCombo();
-      else if (winfsActive) setActive(false, true);
+      else if (isActive()) setActive(false);
     } else if (!settings.combo && comboOn) {
       exitCombo();
     }
@@ -386,46 +566,9 @@
     if (!settings.pip) removePipButton();
     if (!settings.fit) requestUnfit();
     else if (isActive() && !comboOn) requestFit();
+    // 名前の表示形式が変わったら、置換済みの名前にも新しい形式を反映する
+    processCommentNames();
     ensureAll();
-  }
-
-  /* ---------- 数字キー無効化の動作中インジケータ ---------- */
-
-  function createBadge() {
-    var badge = document.createElement('span');
-    badge.id = BADGE_ID;
-    badge.title = '拡張機能「YouTube ツールボックス」が動作中です（数字キー1-9のシーク無効化）';
-    badge.style.cssText = [
-      'display:inline-flex',
-      'align-items:center',
-      'gap:5px',
-      'margin-left:8px',
-      'font-size:12px',
-      'line-height:1.7',
-      'white-space:nowrap',
-      'vertical-align:middle',
-      'color:var(--yt-spec-text-primary, #888)'
-    ].join(';');
-
-    var dot = document.createElement('span');
-    dot.style.cssText = 'width:7px;height:7px;border-radius:50%;background:#2ba640;flex:none';
-    badge.appendChild(dot);
-    badge.appendChild(document.createTextNode('1 ~ 9キー無効化中'));
-    return badge;
-  }
-
-  function ensureBadge() {
-    if (!settings.numkey) {
-      var offBadge = document.getElementById(BADGE_ID);
-      if (offBadge) offBadge.remove();
-      return;
-    }
-    if (document.getElementById(BADGE_ID)) return;
-    // 指定の場所：動画ページのメニュー（ytd-watch-metadata内）
-    var target = document.querySelector('#menu > .ytd-watch-metadata.style-scope')
-      || document.querySelector('ytd-watch-metadata #menu');
-    if (!target) return;
-    target.appendChild(createBadge());
   }
 
   /* ---------- コントロールバーのボタン（全画面ボタンの左隣） ---------- */
@@ -749,14 +892,22 @@
     if (endpoint) tsSeek(endpoint, event);
   }, true);
 
-  /* ---------- コメント欄の名前をハンドルからユーザー名に戻す ---------- */
+  /* ---------- 投稿者の名前をハンドルからチャンネル名に戻す ---------- */
   // 拡張機能「YouTubeコメント欄の名前を元に戻す」と同等の中心機能を自前実装したもの
   // （元のコードは組み込まず、仕組みのみ参考にした）。
-  // 投稿者のチャンネルIDからRSSフィードのタイトル（＝チャンネル名）を取得して
-  // 置き換える。ハンドル形式のリンクはチャンネルページの og:title から解決する。
-  // 対象は動画ページのコメント投稿者名のみ（ライブチャット・Studioは対象外）。
+  // 対象は動画ページのコメント投稿者名と、ライブチャット（そのリプレイを含む）の
+  // 投稿者名。ライブチャットは別フレーム（/live_chat）で動くため、manifest 側で
+  // そのURLにもこのスクリプトを注入している。
+  // 名前の解決：チャンネルIDからはチャンネルページの og:title（名前）と
+  // canonical / vanity URL（ハンドル）を取得し、取れない場合はRSSフィードの
+  // タイトルで名前だけでも補う。ハンドル形式のリンクは og:title から名前を取る。
+  // 表示形式は設定 nameFormat で切り替える：
+  //   'name'       チャンネル名
+  //   'nameHandle' チャンネル名 (@ユーザー名)
+  //   'handleName' @ユーザー名 (チャンネル名)
+  // ハンドルが分からない場合はどの形式でもチャンネル名のみになる。
 
-  var channelNameCache = {};  // key -> チャンネル名（'' は取得失敗）
+  var channelInfoCache = {};  // key -> {name, handle}（name:'' は取得失敗）
   var nameWaiters = {};       // key -> [適用関数]
 
   function decodeEntities(s) {
@@ -764,6 +915,35 @@
       .replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
   }
 
+  // ハンドルの表記ゆれを直す。チャンネルページのHTMLから取ったハンドルは、
+  // 日本語部分が %E3%81%82… のようにパーセントエンコードされていたり、
+  // JSON内の \u3042… のようなエスケープのままだったりするため、そのまま
+  // 表示すると化ける。表示直前にここで一括してデコードする。
+  function normalizeHandle(handle) {
+    if (!handle) return '';
+    var out = String(handle).trim();
+    out = out.replace(/\\u([0-9a-fA-F]{4})/g, function (m, hex) {
+      return String.fromCharCode(parseInt(hex, 16));
+    });
+    try {
+      out = decodeURIComponent(out);
+    } catch (err) {
+      // '%' を素で含むハンドル等ではデコードできないので元の表記を使う
+    }
+    return out.trim();
+  }
+
+  function formatAuthorName(name, handle) {
+    if (!name) return '';
+    handle = normalizeHandle(handle);
+    if (handle && handle.charAt(0) !== '@') handle = '@' + handle;
+    if (!handle) return name;
+    if (settings.nameFormat === 'nameHandle') return name + ' (' + handle + ')';
+    if (settings.nameFormat === 'handleName') return handle + ' (' + name + ')';
+    return name;
+  }
+
+  // RSSフィードのタイトル（＝チャンネル名）だけを取得する（フォールバック用）
   function fetchNameByChannelId(channelId, done) {
     fetch('https://www.youtube.com/feeds/videos.xml?channel_id=' + encodeURIComponent(channelId))
       .then(function (res) { return res.ok ? res.text() : ''; })
@@ -779,6 +959,33 @@
       .catch(function () { done(''); });
   }
 
+  // チャンネルページから名前（og:title）とハンドル（canonical / vanity URL）を取る
+  function fetchInfoByChannelId(channelId, done) {
+    fetch('https://www.youtube.com/channel/' + encodeURIComponent(channelId))
+      .then(function (res) { return res.ok ? res.text() : ''; })
+      .then(function (html) {
+        var name = '';
+        var handle = '';
+        var m = /<meta property="og:title" content="([^"]*)"/.exec(html || '');
+        if (m) name = decodeEntities(m[1]).trim();
+        var h = /<link rel="canonical" href="https?:\/\/www\.youtube\.com\/(@[^"]+)"/.exec(html || '')
+          || /"vanityChannelUrl":"https?:\\\/\\\/www\.youtube\.com\\\/(@(?:\\.|[^"\\])+)"/.exec(html || '');
+        if (h) handle = decodeEntities(h[1]).trim();
+        if (name) {
+          done({ name: name, handle: handle });
+          return;
+        }
+        fetchNameByChannelId(channelId, function (n) {
+          done({ name: n, handle: handle });
+        });
+      })
+      .catch(function () {
+        fetchNameByChannelId(channelId, function (n) {
+          done({ name: n, handle: '' });
+        });
+      });
+  }
+
   function fetchNameByHandle(handle, done) {
     fetch('https://www.youtube.com/' + handle)
       .then(function (res) { return res.ok ? res.text() : ''; })
@@ -791,9 +998,9 @@
       .catch(function () { done(''); });
   }
 
-  function resolveChannelName(key, fetcher, apply) {
-    if (channelNameCache[key] !== undefined) {
-      if (channelNameCache[key]) apply(channelNameCache[key]);
+  function resolveChannelInfo(key, fetcher, apply) {
+    if (channelInfoCache[key] !== undefined) {
+      if (channelInfoCache[key].name) apply(channelInfoCache[key]);
       return;
     }
     if (nameWaiters[key]) {
@@ -801,42 +1008,58 @@
       return;
     }
     nameWaiters[key] = [apply];
-    fetcher(function (name) {
-      channelNameCache[key] = name;
+    fetcher(function (info) {
+      channelInfoCache[key] = info || { name: '', handle: '' };
       var ws = nameWaiters[key] || [];
       delete nameWaiters[key];
-      if (name) {
-        for (var i = 0; i < ws.length; i++) ws[i](name);
+      if (channelInfoCache[key].name) {
+        for (var i = 0; i < ws.length; i++) ws[i](channelInfoCache[key]);
       }
     });
   }
 
+  /* ----- コメント欄 ----- */
+
   function processAuthorLink(link) {
     var href = link.getAttribute('href') || '';
     if (!href) return;
-    // YouTubeはDOM要素を使い回すため、処理済み判定はhrefとセットで持つ
-    if (link.getAttribute('data-tm-name-for') === href) return;
-    link.setAttribute('data-tm-name-for', href);
 
-    var apply = function (name) {
-      if (link.getAttribute('href') !== href) return; // 別の投稿者に使い回されていたら何もしない
-      if (!link.title) link.title = (link.textContent || '').trim();
-      link.textContent = name;
-    };
-
+    var key = null;
+    var fetcher = null;
     var idMatch = /\/channel\/(UC[\w-]+)/.exec(href);
+    var handleMatch = /\/(@[^\/?#]+)/.exec(href);
     if (idMatch) {
       (function (id) {
-        resolveChannelName('id:' + id, function (done) { fetchNameByChannelId(id, done); }, apply);
+        key = 'id:' + id;
+        fetcher = function (done) { fetchInfoByChannelId(id, done); };
       })(idMatch[1]);
-      return;
-    }
-    var handleMatch = /\/(@[^\/?#]+)/.exec(href);
-    if (handleMatch) {
+    } else if (handleMatch) {
       (function (h) {
-        resolveChannelName('h:' + h, function (done) { fetchNameByHandle(h, done); }, apply);
+        key = 'h:' + h;
+        fetcher = function (done) {
+          fetchNameByHandle(h, function (n) { done({ name: n, handle: h }); });
+        };
       })(handleMatch[1]);
     }
+    if (!key) return;
+
+    var apply = function (info) {
+      if (link.getAttribute('href') !== href) return; // 別の投稿者に使い回されていたら何もしない
+      if (!info || !info.name) return;
+      if (!link.title) link.title = (link.textContent || '').trim();
+      var text = formatAuthorName(info.name, info.handle);
+      if (text && link.textContent !== text) link.textContent = text;
+    };
+
+    // YouTubeはDOM要素を使い回すため、処理済み判定はhrefとセットで持つ。
+    // 処理済みでも、表示形式が変わっていたらキャッシュから再適用する。
+    if (link.getAttribute('data-tm-name-for') === href) {
+      var cached = channelInfoCache[key];
+      if (cached) apply(cached);
+      return;
+    }
+    link.setAttribute('data-tm-name-for', href);
+    resolveChannelInfo(key, fetcher, apply);
   }
 
   function processCommentNames() {
@@ -846,6 +1069,77 @@
       'ytd-comment-thread-renderer #author-text, ytd-comment-view-model #author-text, ytd-comment-renderer #author-text'
     );
     for (var i = 0; i < links.length; i++) processAuthorLink(links[i]);
+  }
+
+  /* ----- ライブチャット（リプレイを含む） ----- */
+  // チャットの投稿者名要素（#author-name）から、その投稿者のチャンネルIDを取る。
+  // レンダラー要素の Polymer データ（data.authorExternalChannelId）を、要素自身と
+  // 祖先要素・ShadyDOM のホスト経由で探す（元拡張機能のライブチャット対応と同じ筋）。
+
+  function channelIdFromDataHolder(obj) {
+    try {
+      if (!obj) return null;
+      if (obj.data && obj.data.authorExternalChannelId) return obj.data.authorExternalChannelId;
+      if (obj.__data && obj.__data.data && obj.__data.data.authorExternalChannelId) {
+        return obj.__data.data.authorExternalChannelId;
+      }
+      var dh = obj.__dataHost;
+      if (dh && dh.__data && dh.__data.data && dh.__data.data.authorExternalChannelId) {
+        return dh.__data.data.authorExternalChannelId;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  function extractChatChannelId(nameEl) {
+    var node = nameEl;
+    for (var i = 0; node && i < 12; i++) {
+      var id = channelIdFromDataHolder(node);
+      if (id) return id;
+      if (node.host) {
+        id = channelIdFromDataHolder(node.host);
+        if (id) return id;
+      }
+      var next = node.parentNode || null;
+      if (!next && node.__shady && node.__shady.parentNode) {
+        next = node.__shady.parentNode.host || node.__shady.parentNode;
+      }
+      node = next;
+    }
+    return null;
+  }
+
+  function processChatAuthor(nameEl) {
+    var id = extractChatChannelId(nameEl);
+    if (!id) return;
+    var key = 'id:' + id;
+
+    var apply = function (info) {
+      if (!info || !info.name) return;
+      var text = formatAuthorName(info.name, info.handle);
+      if (text && nameEl.textContent !== text) nameEl.textContent = text;
+    };
+
+    // 処理済みでも、表示形式が変わっていたらキャッシュから再適用する
+    if (nameEl.getAttribute('data-tm-chat-for') === id) {
+      var cached = channelInfoCache[key];
+      if (cached) apply(cached);
+      return;
+    }
+    nameEl.setAttribute('data-tm-chat-for', id);
+    resolveChannelInfo(key, function (done) { fetchInfoByChannelId(id, done); }, apply);
+  }
+
+  function processChatNames() {
+    if (!settings.names) return;
+    if (location.pathname.indexOf('/live_chat') !== 0) return;
+    var els = document.querySelectorAll(
+      'yt-live-chat-text-message-renderer #author-name,' +
+      'yt-live-chat-paid-message-renderer #author-name,' +
+      'yt-live-chat-paid-sticker-renderer #author-name,' +
+      'yt-live-chat-membership-item-renderer #author-name'
+    );
+    for (var i = 0; i < els.length; i++) processChatAuthor(els[i]);
   }
 
   /* ---------- ライブ時計 ---------- */
@@ -1042,10 +1336,11 @@
   /* ---------- 起動 ---------- */
 
   function ensureAll() {
-    ensureBadge();
     ensureButton();
     ensurePipButton();
     ensureClock();
+    ensureWinfsTitle();
+    processChatNames();
   }
 
   function start() {
@@ -1053,12 +1348,39 @@
     ensureAll();
     restoreWinfsState();
     processCommentNames();
-    // コメントはスクロールで随時読み込まれるため、定期的に未処理分を拾う
-    setInterval(processCommentNames, 2000);
-    // YouTubeはSPAでDOMが差し替わるため、監視してインジケータとボタンを維持する
+    processChatNames();
+    // コメント・チャットはスクロールや新規投稿で随時読み込まれるため、
+    // 定期的に未処理分を拾う
+    setInterval(function () {
+      processCommentNames();
+      processChatNames();
+    }, 2000);
+    // YouTubeはSPAでDOMが差し替わるため、監視してボタン等を維持する
     var observer = new MutationObserver(ensureAll);
     observer.observe(document.documentElement, { childList: true, subtree: true });
     window.addEventListener('yt-navigate-finish', onNavigateFinish);
+    // ウィンドウFS中、マウスを動かしたらタイトルを出し直す
+    document.addEventListener('mousemove', function () {
+      if (isActive()) showWinfsTitle();
+    });
+    // 一時停止したらタイトルを出し、再生を再開したら消去タイマーを仕切り直す
+    document.addEventListener('pause', function (e) {
+      if (isActive() && e.target && e.target.tagName === 'VIDEO') showWinfsTitle();
+    }, true);
+    document.addEventListener('play', function (e) {
+      if (isActive() && e.target && e.target.tagName === 'VIDEO') showWinfsTitle();
+    }, true);
+    // 動画が最後まで再生されたら、設定に応じてフルスクリーンを解除する。
+    // ended はバブルしないため capture で受ける。再生が始まったら
+    // 「解除済み」フラグを戻し、次の終了でも解除できるようにする。
+    document.addEventListener('ended', function (e) {
+      if (e.target && e.target.tagName === 'VIDEO') exitFullscreenOnEnd();
+    }, true);
+    document.addEventListener('play', function (e) {
+      if (e.target && e.target.tagName === 'VIDEO') endExitHandled = false;
+    }, true);
+    // ended イベントを取りこぼした場合の保険（ライブ終了時など）
+    setInterval(checkVideoEnded, 2000);
     // ボタンの取りこぼし対策の定期チェック（軽い確認のみ）
     setInterval(ensureButton, 1500);
   }

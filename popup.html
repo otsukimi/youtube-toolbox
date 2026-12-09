@@ -13,6 +13,14 @@
     width: 300px;
   }
   h1 { font-size: 14px; margin: 0 0 6px; }
+  .section {
+    font-size: 12px;
+    font-weight: bold;
+    margin: 12px 0 2px;
+    padding-bottom: 4px;
+    border-bottom: 2px solid rgba(128, 128, 128, 0.45);
+  }
+  .section:first-of-type { margin-top: 4px; }
   .row {
     display: flex;
     align-items: center;
@@ -21,6 +29,9 @@
     padding: 7px 0;
     border-top: 1px solid rgba(128, 128, 128, 0.3);
   }
+  .row.sub { padding-left: 16px; }
+  .row.sub .label { font-size: 12px; }
+  .row.disabled { opacity: 0.45; }
   .label { flex: 1; }
   .note { color: #888; font-size: 11px; margin-top: 2px; }
   .footer { color: #888; font-size: 11px; margin-top: 10px; }
@@ -41,28 +52,68 @@
   }
   .switch input:checked + .track { background: #2ba640; }
   .switch input:checked + .track::before { transform: translateX(16px); }
+  .switch input:disabled + .track { cursor: default; }
+  select {
+    font-size: 12px;
+    max-width: 180px;
+    flex: none;
+  }
+  select:disabled { cursor: default; }
+  .panic-row { padding: 9px 0 2px 16px; }
+  .panic-button {
+    width: 100%;
+    font-size: 12px;
+    padding: 7px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(200, 60, 60, 0.7);
+    background: rgba(200, 60, 60, 0.12);
+    color: #d33;
+    cursor: pointer;
+  }
+  .panic-button:active { background: rgba(200, 60, 60, 0.3); }
 </style>
 </head>
 <body>
   <h1>YouTube ツールボックス</h1>
 
-  <div class="row">
-    <div class="label">数字キー1〜9のシーク無効化</div>
-    <label class="switch"><input type="checkbox" data-key="numkey"><span class="track"></span></label>
-  </div>
+  <div class="section">ウィンドウフルスクリーン</div>
 
   <div class="row">
     <div class="label">ウィンドウフルスクリーン
-      <div class="note">Wキー／コントロールバーのボタン</div>
+      <div class="note">Wキー／コントロールバーのボタン。ONの間、プレイヤー上部に動画タイトルも表示します</div>
     </div>
     <label class="switch"><input type="checkbox" data-key="winfs"><span class="track"></span></label>
   </div>
 
-  <div class="row">
+  <div class="row sub">
+    <div class="label">FキーでF11連動フルスクリーン</div>
+    <label class="switch"><input type="checkbox" data-key="combo"><span class="track"></span></label>
+  </div>
+
+  <div class="row sub">
     <div class="label">ウィンドウを動画サイズに合わせる
       <div class="note">ウィンドウフルスクリーンの間、ウィンドウを動画の解像度に合わせて拡縮します（終了時に元の大きさに戻ります）</div>
     </div>
     <label class="switch"><input type="checkbox" data-key="fit"><span class="track"></span></label>
+  </div>
+
+  <div class="row sub">
+    <div class="label">動画の終了時にフルスクリーンを解除
+      <div class="note">動画・ライブ配信・プレミア公開が最後まで再生されたら、ウィンドウフルスクリーン（F11連動含む）を自動で終了します</div>
+    </div>
+    <label class="switch"><input type="checkbox" data-key="exitOnEnd"><span class="track"></span></label>
+  </div>
+
+  <div class="panic-row">
+    <button type="button" id="winfsPanic" class="panic-button">ウィンドウフルスクリーンをすべて解除</button>
+    <div class="note">開いているすべてのタブのウィンドウフルスクリーン／F11連動／サイズ合わせを解除し、状態の記憶も消します</div>
+  </div>
+
+  <div class="section">その他の機能</div>
+
+  <div class="row">
+    <div class="label">数字キー1〜9のシーク無効化</div>
+    <label class="switch"><input type="checkbox" data-key="numkey"><span class="track"></span></label>
   </div>
 
   <div class="row">
@@ -73,20 +124,24 @@
   </div>
 
   <div class="row">
-    <div class="label">FキーでF11連動フルスクリーン
-      <div class="note">ウィンドウフルスクリーンがオフのときは動作しません</div>
-    </div>
-    <label class="switch"><input type="checkbox" data-key="combo"><span class="track"></span></label>
-  </div>
-
-  <div class="row">
     <div class="label">タイムスタンプのスクロール防止</div>
     <label class="switch"><input type="checkbox" data-key="timestamp"><span class="track"></span></label>
   </div>
 
   <div class="row">
-    <div class="label">コメント欄の名前をユーザー名に戻す</div>
+    <div class="label">名前をチャンネル名に戻す
+      <div class="note">コメント欄とライブチャット（リプレイ含む）の投稿者名が対象です</div>
+    </div>
     <label class="switch"><input type="checkbox" data-key="names"><span class="track"></span></label>
+  </div>
+
+  <div class="row sub">
+    <div class="label">名前の表示形式</div>
+    <select data-setting="nameFormat">
+      <option value="name">チャンネル名</option>
+      <option value="nameHandle">チャンネル名 (@ユーザー名)</option>
+      <option value="handleName">@ユーザー名 (チャンネル名)</option>
+    </select>
   </div>
 
   <div class="row">
