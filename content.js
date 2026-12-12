@@ -30,11 +30,14 @@
 //   （ウィンドウ自体の拡縮は background.js が chrome.windows で行う）。
 //   もう1つの追加設定「動画の終了時にフルスクリーンを解除する」（初期値オフ）:
 //   動画が最後まで再生されたら（ライブ配信・プレミア公開の終了時を含む）、
-//   ウィンドウFS／F11連動コンボを自動で終了する。
+//   ウィンドウFS／F11連動コンボに加え、通常の全画面も自動で終了する。
 //   ウィンドウFS中は、通常の全画面の呼び出し（動画のダブルクリック／
 //   プレイヤーの全画面ボタン）をブロックする（Fキーは 3) で上書き済み）。
 //   イベントの先回りに加え、全画面APIの呼び出し自体も fsblock.js
 //   （MAIN world）がウィンドウFS中だけ無効化する。
+//   逆に通常の全画面の間は、競合や表示崩れを避けるため、ウィンドウFS
+//   関連の操作（Wキー／ボタン／Fキー連動）を無効にする（Fキーは通常通り
+//   全画面の終了として働く）。
 //
 // 注意: YouTubeはTrusted Typesを有効化しているため、innerHTMLへの文字列代入は使わない。
 // DOMはすべて createElement / createElementNS / textContent で組み立てる。
@@ -94,20 +97,33 @@
     });
   } catch (err) {}
 
-  // 起動時に記憶した状態を復元し、他のタブでの変更にも追従する
-  function restoreWinfsState() {
+  // 記憶したWinFS状態をこのタブに適用する（オンの場合のみ）
+  function applyStoredWinfsState() {
     try {
       chrome.storage.local.get(STORAGE_KEY, function (res) {
-        if (res && res[STORAGE_KEY] && !comboOn) setActive(true);
+        if (res && res[STORAGE_KEY] && !comboOn && !isActive()) setActive(true);
       });
     } catch (err) {}
+  }
+
+  // 起動時に記憶した状態を復元し、他のタブでの変更にも追従する
+  function restoreWinfsState() {
+    applyStoredWinfsState();
     try {
       chrome.storage.onChanged.addListener(function (changes, area) {
         if (area !== 'local' || !changes[STORAGE_KEY] || comboOn) return;
         var on = !!changes[STORAGE_KEY].newValue;
+        // 通常全画面の間はオンへの追従を見送る（競合・表示崩れ防止）。
+        // 全画面を抜けた時点で下の fullscreenchange が追従し直す。
+        if (on && document.fullscreenElement) return;
         if (on !== isActive()) setActive(on);
       });
     } catch (err) {}
+    // 通常全画面を抜けたら、記憶されたWinFS状態に追従し直す
+    // （全画面中に他のタブでオンにされた場合の取りこぼし対策）
+    document.addEventListener('fullscreenchange', function () {
+      if (!document.fullscreenElement && settings.winfs) applyStoredWinfsState();
+    });
   }
 
   /* ---------- 操作時のポップアップ（トースト） ---------- */
@@ -153,6 +169,8 @@
   // （background.js が chrome.windows で実行し、終了時は元の大きさ・位置に戻す）。
 
   function requestFit() {
+    // 通常全画面の間はウィンドウの拡縮をしない（競合・表示崩れ防止）
+    if (document.fullscreenElement) return;
     var video = document.querySelector('video');
     if (!video) return;
     if (!video.videoWidth || !video.videoHeight) {
@@ -228,6 +246,12 @@
     if (comboOn) {
       exitCombo();
       showToast('フルスクリーンを終了しました');
+      return;
+    }
+    // 通常全画面の間はウィンドウFSをオンにしない（競合・表示崩れ防止）。
+    // 万一両方有効になっている場合のオフ操作は許可する。
+    if (!isActive() && document.fullscreenElement) {
+      showToast('通常の全画面中はウィンドウフルスクリーンは使えません');
       return;
     }
     var on = !isActive();
@@ -343,6 +367,7 @@
   /* ---------- 動画の終了時にフルスクリーンを解除する ---------- */
   // 設定 exitOnEnd がオンのとき、動画が最後まで再生されたら
   // ウィンドウFS（F11連動コンボ中ならコンボごと）を自動で終了する。
+  // 通常の全画面（YouTube標準の全画面）のときも同じく解除する。
   // ライブ配信・プレミア公開は、配信が終わって再生が終端に達した時点で
   // video の ended が立つため、同じ仕組みで扱える。
   // ended イベントの取りこぼし対策として、再生中の定期チェックでも
@@ -351,14 +376,23 @@
   var endExitHandled = false; // この「終了」に対して解除済みかどうか
 
   function exitFullscreenOnEnd() {
-    if (!settings.exitOnEnd || !isActive() || endExitHandled) return;
+    if (!settings.exitOnEnd || endExitHandled) return;
+    var nativeFs = !!document.fullscreenElement;
+    if (!isActive() && !nativeFs) return;
     endExitHandled = true;
+    if (nativeFs) {
+      var p = null;
+      try { p = document.exitFullscreen(); } catch (err) {}
+      if (p && p.catch) p.catch(function () {});
+    }
     if (comboOn) {
       exitCombo();
       showToast('動画が終了したため、フルスクリーンを終了しました');
-    } else {
+    } else if (isActive()) {
       setActive(false);
       showToast('動画が終了したため、ウィンドウフルスクリーンを終了しました');
+    } else {
+      showToast('動画が終了したため、フルスクリーンを終了しました');
     }
   }
 
@@ -518,8 +552,11 @@
 
     var hasPlayer = !!document.querySelector('#movie_player');
 
-    // Fキーで「ウィンドウFS＋ブラウザFS」を同時切り替え（YouTube標準のFキーを上書き）
-    if ((e.key === 'f' || e.key === 'F') && hasPlayer && settings.winfs && settings.combo) {
+    // Fキーで「ウィンドウFS＋ブラウザFS」を同時切り替え（YouTube標準のFキーを上書き）。
+    // ただし通常全画面の間は上書きせず、YouTube標準の「全画面終了」に任せる
+    // （競合・表示崩れ防止のため、通常全画面中はWinFS関連の操作を無効にする）。
+    if ((e.key === 'f' || e.key === 'F') && hasPlayer && settings.winfs && settings.combo &&
+        !document.fullscreenElement) {
       e.preventDefault();
       e.stopPropagation();
       if (comboOn) {

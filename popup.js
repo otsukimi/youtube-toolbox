@@ -40,9 +40,11 @@ chrome.storage.local.get({ tmSettings: null }, function (items) {
     });
   });
 
-  // ウィンドウフルスクリーン配下の小項目（F11連動／サイズ合わせ／終了時解除）は、
-  // 本体がオフのときは操作できないようグレーアウトする（保存値自体は保持する）
-  var subKeys = ['combo', 'fit', 'exitOnEnd'];
+  // ウィンドウフルスクリーン配下の小項目（F11連動／サイズ合わせ）は、
+  // 本体がオフのときは操作できないようグレーアウトする（保存値自体は保持する）。
+  // 「動画の終了時にフルスクリーンを解除」は通常の全画面にも効くため、
+  // 本体のオン／オフとは独立した項目として「その他の機能」に置いている。
+  var subKeys = ['combo', 'fit'];
   var winfsBox = document.querySelector('input[type="checkbox"][data-key="winfs"]');
   function refreshSubStates() {
     var on = !!(winfsBox && winfsBox.checked);
