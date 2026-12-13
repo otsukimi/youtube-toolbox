@@ -17,7 +17,9 @@
 //      （対象：動画ページのコメント＋ライブチャットとそのリプレイ。
 //       表示形式は設定で「チャンネル名」「チャンネル名 (@ユーザー名)」「@ユーザー名 (チャンネル名)」から選択）
 //   6) ライブ時計：プレイヤーの時間表示の隣に、再生位置に対応する実時刻
-//      （配信開始時刻＋再生位置）を表示する（ライブ／プレミア公開のみ）
+//      （配信開始時刻＋再生位置）を表示する（ライブ／プレミア公開のみ）。
+//      進行中のライブ配信・プレミア公開では、実時刻の代わりに配信開始からの
+//      経過時間を表示する
 //   7) コントロールバーのピクチャーインピクチャー（PiP）ボタン
 //      （ウィンドウFSボタンの左隣。クリックでPiPの開始／終了）
 //   8) 表示の整理（styles.css で実施）：本家の全画面表示中は動画右下の
@@ -1229,9 +1231,13 @@
   // 開始時刻はページ内のプレイヤー情報（liveBroadcastDetails.startTimestamp）から
   // 取得する。本家のような外部APIは使わない。表示形式は本家の初期設定
   // 「(Y-M-D H:I:S)」に固定（例: (2026-12-04 03:04:05)）。
+  // ただし進行中のライブ配信・プレミア公開では、実時刻はほぼ現在時刻になって
+  // 意味が薄いため、代わりに配信開始からの経過時間（例: (経過 1:23:45)）を
+  // 表示する。進行中かどうかはページ読み込み時点の情報で判定するため、
+  // 視聴中に配信が終了しても、再読み込み・ページ移動までは経過表示のままになる。
 
   var CLOCK_FORMAT = '(Y-M-D H:I:S)';
-  var liveStartCache = {};    // videoId -> 開始時刻(ms) / null（ライブでない）
+  var liveInfoCache = {};     // videoId -> {start: 開始時刻(ms), live: 進行中か} / null（ライブでない）
   var liveStartPending = {};  // videoId -> true（取得中）
   var clockTimerStarted = false;
 
@@ -1275,46 +1281,62 @@
     return sec;
   }
 
-  // ページHTML（または埋め込みJSON）から配信開始時刻を取り出す
-  function extractLiveStart(text) {
+  // ページHTML（または埋め込みJSON）から配信開始時刻と進行中かどうかを取り出す
+  // liveBroadcastDetails が複数現れる場合は、開始時刻が取れた最初のものを使う
+  function extractLiveInfo(text) {
     if (!text) return null;
     var idx = text.indexOf('liveBroadcastDetails');
-    if (idx === -1) return null;
-    var m = /"startTimestamp":"([^"]+)"/.exec(text.slice(idx, idx + 600));
-    if (!m) return null;
-    var t = new Date(m[1]).getTime();
-    return isNaN(t) ? null : t;
+    while (idx !== -1) {
+      var seg = text.slice(idx, idx + 600);
+      var m = /"startTimestamp":"([^"]+)"/.exec(seg);
+      if (m) {
+        var t = new Date(m[1]).getTime();
+        if (!isNaN(t)) {
+          var live;
+          var lm = /"isLiveNow":(true|false)/.exec(seg);
+          if (lm) {
+            live = lm[1] === 'true';
+          } else {
+            // isLiveNow が無い場合は、終了時刻が無く開始済みなら進行中とみなす
+            live = seg.indexOf('"endTimestamp"') === -1 && t <= Date.now();
+          }
+          return { start: t, live: live };
+        }
+      }
+      idx = text.indexOf('liveBroadcastDetails', idx + 1);
+    }
+    return null;
   }
 
   // 初期表示のページに埋め込まれたプレイヤー情報から探す（別動画の情報と
   // 混ざらないよう、対象のvideoIdを含むスクリプトだけを見る）
-  function liveStartFromDom(videoId) {
+  function liveInfoFromDom(videoId) {
     var scripts = document.querySelectorAll('script');
     for (var i = 0; i < scripts.length; i++) {
       var txt = scripts[i].textContent || '';
       if (txt.indexOf('liveBroadcastDetails') !== -1 &&
           txt.indexOf('"videoId":"' + videoId + '"') !== -1) {
-        var t = extractLiveStart(txt);
-        if (t !== null) return t;
+        var info = extractLiveInfo(txt);
+        if (info !== null) return info;
       }
     }
     return null;
   }
 
-  function resolveLiveStart(videoId, done) {
-    if (liveStartCache[videoId] !== undefined) {
-      done(liveStartCache[videoId]);
+  function resolveLiveInfo(videoId, done) {
+    if (liveInfoCache[videoId] !== undefined) {
+      done(liveInfoCache[videoId]);
       return;
     }
     if (liveStartPending[videoId]) {
-      setTimeout(function () { resolveLiveStart(videoId, done); }, 500);
+      setTimeout(function () { resolveLiveInfo(videoId, done); }, 500);
       return;
     }
     liveStartPending[videoId] = true;
 
-    var fromDom = liveStartFromDom(videoId);
+    var fromDom = liveInfoFromDom(videoId);
     if (fromDom !== null) {
-      liveStartCache[videoId] = fromDom;
+      liveInfoCache[videoId] = fromDom;
       liveStartPending[videoId] = false;
       done(fromDom);
       return;
@@ -1323,13 +1345,13 @@
     fetch('https://www.youtube.com/watch?v=' + encodeURIComponent(videoId))
       .then(function (res) { return res.ok ? res.text() : ''; })
       .then(function (html) {
-        var t = extractLiveStart(html);
-        liveStartCache[videoId] = t;
+        var info = extractLiveInfo(html);
+        liveInfoCache[videoId] = info;
         liveStartPending[videoId] = false;
-        done(t);
+        done(info);
       })
       .catch(function () {
-        liveStartCache[videoId] = null;
+        liveInfoCache[videoId] = null;
         liveStartPending[videoId] = false;
         done(null);
       });
@@ -1340,23 +1362,44 @@
     if (el) el.remove();
   }
 
-  function insertClock(start) {
-    var duration = document.querySelector('#movie_player .ytp-time-duration') ||
-      document.querySelector('.ytp-time-duration');
-    if (!duration || !duration.parentNode) return;
+  // 見えている要素を選ぶ。YouTubeのページには隠れた複製のコントロールが
+  // 含まれることがあり（右側コントロールで確認済み）、先頭の要素が隠れていると
+  // 時計も一緒に見えなくなってしまう。進行中ライブではプレイヤーのUI組み替えで
+  // 複製の並びが変わるため、毎回見えている方を選ぶ。
+  function visibleEl(selector) {
+    var els = document.querySelectorAll(selector);
+    for (var i = 0; i < els.length; i++) {
+      if (els[i].offsetParent !== null) return els[i];
+    }
+    return els.length ? els[0] : null;
+  }
+
+  function insertClock(info) {
+    // 置き場所は時間表示（.ytp-time-display）の直後。時間表示の中
+    // （再生位置／長さ／「ライブ」バッジの並び）に割り込むと、進行中ライブで
+    // プレイヤーがその並びを組み替えたときに時計が消えてしまうため、外に置く。
+    var anchor = visibleEl('#movie_player .ytp-time-display') ||
+      visibleEl('.ytp-time-display') ||
+      visibleEl('#movie_player .ytp-time-duration') ||
+      visibleEl('.ytp-time-duration');
+    if (!anchor || !anchor.parentNode) return;
     var el = document.getElementById('tm-live-clock');
     if (!el) {
       el = document.createElement('span');
       el.id = 'tm-live-clock';
-      el.style.cssText = 'color: #ddd;';
+      el.style.cssText = 'color: #ddd; font-size: 13px; align-self: center;';
     }
-    if (el.previousSibling !== duration) {
-      duration.parentNode.insertBefore(el, duration.nextSibling);
+    if (el.previousSibling !== anchor) {
+      anchor.parentNode.insertBefore(el, anchor.nextSibling);
     }
     // 同じ値でもsetAttributeするとDOM変更として記録され、MutationObserver経由で
     // ensureClockが再入してしまうため、変わるときだけ書き換える
-    if (el.getAttribute('data-live-start') !== '' + start) {
-      el.setAttribute('data-live-start', '' + start);
+    if (el.getAttribute('data-live-start') !== '' + info.start) {
+      el.setAttribute('data-live-start', '' + info.start);
+    }
+    var liveAttr = info.live ? '1' : '0';
+    if (el.getAttribute('data-live-now') !== liveAttr) {
+      el.setAttribute('data-live-now', liveAttr);
     }
     updateClock();
     if (!clockTimerStarted) {
@@ -1370,18 +1413,40 @@
     if (!el) return;
     var start = parseInt(el.getAttribute('data-live-start') || '', 10);
     if (isNaN(start)) return;
-    var current = document.querySelector('#movie_player .ytp-time-current') ||
-      document.querySelector('.ytp-time-current');
-    var sec;
-    if (current && current.textContent) {
-      // シークバー操作中も表示位置に追従させるため、再生位置の表示テキストを使う
-      sec = convertTimeToSec(current.textContent.trim());
+    var text;
+    if (el.getAttribute('data-live-now') === '1') {
+      // 進行中は配信開始からの経過時間を表示する（実時刻だとほぼ現在時刻になるため）
+      var elapsed = Math.max(0, Math.floor((Date.now() - start) / 1000));
+      var eh = Math.floor(elapsed / 3600);
+      var em = Math.floor((elapsed % 3600) / 60);
+      var es = elapsed % 60;
+      text = ' (経過 ' + eh + ':' + zerofill(em, 2) + ':' + zerofill(es, 2) + ')';
     } else {
-      var video = document.querySelector('video');
-      if (!video) return;
-      sec = Math.floor(video.currentTime || 0);
+      var current = document.querySelector('#movie_player .ytp-time-current') ||
+        document.querySelector('.ytp-time-current');
+      // シークバー操作中も表示位置に追従させるため、再生位置の表示テキストを使う
+      var sec = null;
+      var curTxt = current && current.textContent ? current.textContent.trim() : '';
+      if (curTxt.charAt(0) === '-') {
+        // 時間表示をクリックして残り時間表示（例: -12:34）になっている場合は
+        // 再生位置 = 長さ - 残り時間 で求める
+        var durEl = visibleEl('#movie_player .ytp-time-duration') ||
+          visibleEl('.ytp-time-duration');
+        var durTxt = durEl && durEl.textContent ? durEl.textContent.trim() : '';
+        if (durTxt && durTxt.charAt(0) !== '-') {
+          sec = convertTimeToSec(durTxt) - convertTimeToSec(curTxt.slice(1));
+        }
+      } else if (curTxt) {
+        sec = convertTimeToSec(curTxt);
+      }
+      if (sec === null) {
+        var video = document.querySelector('video');
+        if (!video) return;
+        sec = Math.floor(video.currentTime || 0);
+      }
+      if (sec < 0) sec = 0;
+      text = ' ' + formatClock(new Date(start + sec * 1000));
     }
-    var text = ' ' + formatClock(new Date(start + sec * 1000));
     // 同じ文字列でも代入するとテキストノードが差し替わりDOM変更が発生し、
     // MutationObserver → ensureAll → ensureClock → updateClock の無限ループで
     // ページがフリーズする（時計が出るライブ／アーカイブページでのみ発生）。
@@ -1403,11 +1468,11 @@
       removeClock();
       return;
     }
-    resolveLiveStart(videoId, function (start) {
+    resolveLiveInfo(videoId, function (info) {
       // 取得中に別の動画へ移っていたら何もしない
       if (tsVideoIdFromUrl(location.href) !== videoId) return;
-      if (start === null) removeClock();
-      else insertClock(start);
+      if (info === null) removeClock();
+      else insertClock(info);
     });
   }
 
@@ -1461,6 +1526,8 @@
     setInterval(checkVideoEnded, 2000);
     // ボタンの取りこぼし対策の定期チェック（軽い確認のみ）
     setInterval(ensureButton, 1500);
+    // ライブ時計も、プレイヤーのDOM組み替えで消えた場合に備えて定期的に置き直す
+    setInterval(ensureClock, 1500);
   }
 
   if (document.readyState === 'loading') {
